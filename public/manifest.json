@@ -1,0 +1,9 @@
+{
+  "title": "DSTV / NC1 Viewer (Internal)",
+  "description": "Internal Tekla Structures DSTV / NC1 3D & 2D Viewer with scribing, hardstamps, bevels, and 2D measuring tools.",
+  "url": "https://YOUR-HOST-DOMAIN/index.html",
+  "icon": "https://YOUR-HOST-DOMAIN/nc-logo.png",
+  "enabled": true,
+  "configCommand": "open_support",
+  "extensionType": ["project"]
+}
