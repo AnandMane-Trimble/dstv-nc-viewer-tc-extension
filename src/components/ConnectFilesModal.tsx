@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   ChevronRight,
   Cloud,
+  File,
   FileCode2,
   Folder,
   Loader2,
@@ -41,6 +42,8 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
   const [crumbs, setCrumbs] = useState<Crumb[]>([]);
   const [rootId, setRootId] = useState<string | null>(session.project?.rootId ?? null);
   const [viewMode, setViewMode] = useState<'all' | 'folders'>('all');
+  const [showAllFileTypes, setShowAllFileTypes] = useState(false);
+  const [scanInfo, setScanInfo] = useState<string>('');
   const [filterText, setFilterText] = useState('');
   const [loading, setLoading] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
@@ -60,12 +63,15 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
     setError(null);
     try {
       const token = await ensureToken();
-      const { rootId: resolvedRoot, files } = await findAllProjectNcFiles(
+      const summary = await findAllProjectNcFiles(
         { ...session.project, rootId: rootId ?? session.project.rootId },
         token
       );
-      setRootId(resolvedRoot);
-      setItems(files);
+      setRootId(summary.rootId);
+      setItems(summary.files);
+      setScanInfo(
+        `Scanned ${summary.foldersScanned} folder${summary.foldersScanned === 1 ? '' : 's'} (${summary.totalItemsSeen} items)`
+      );
       setViewMode('all');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -74,15 +80,20 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
     }
   };
 
-  const loadFolder = async (folderId: string, nextCrumbs: Crumb[]) => {
+  const loadFolder = async (
+    folderId: string,
+    nextCrumbs: Crumb[],
+    allTypes = showAllFileTypes
+  ) => {
     if (!session.project) return;
     setLoading(true);
     setError(null);
     try {
       const token = await ensureToken();
-      const list = await fetchFolderItems(session.project, folderId, token, false);
+      const list = await fetchFolderItems(session.project, folderId, token, allTypes);
       setItems(list);
       setCrumbs(nextCrumbs);
+      setScanInfo(`${list.length} item${list.length === 1 ? '' : 's'} in folder`);
       setViewMode('folders');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -91,23 +102,21 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
     }
   };
 
-  const openFoldersRoot = async () => {
+  const openFoldersRoot = async (allTypes = showAllFileTypes) => {
     if (!session.project) return;
     setLoading(true);
     setError(null);
     try {
       const token = await ensureToken();
-      const rid =
-        rootId ?? (await fetchProjectRootId(session.project, token));
+      const rid = rootId ?? (await fetchProjectRootId(session.project, token));
       setRootId(rid);
-      await loadFolder(rid, [{ id: rid, name: 'Project Root' }]);
+      await loadFolder(rid, [{ id: rid, name: 'Project Root' }], allTypes);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setLoading(false);
     }
   };
 
-  // Auto-load when opened or when accessToken arrives asynchronously
   useEffect(() => {
     if (session.mode === 'connected' && session.project) {
       loadAllNcFiles();
@@ -180,7 +189,7 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
                   </button>
                   <button
                     className={`vp-btn ${viewMode === 'folders' ? 'active' : ''}`}
-                    onClick={openFoldersRoot}
+                    onClick={() => openFoldersRoot()}
                   >
                     Folders
                   </button>
@@ -190,11 +199,30 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
                   <Search size={13} />
                   <input
                     type="text"
-                    placeholder="Filter .nc1 / .nc / .dstv files..."
+                    placeholder="Filter files..."
                     value={filterText}
                     onChange={(e) => setFilterText(e.target.value)}
                   />
                 </div>
+
+                {viewMode === 'folders' && (
+                  <button
+                    className={`vp-btn ${showAllFileTypes ? 'active' : ''}`}
+                    onClick={() => {
+                      const next = !showAllFileTypes;
+                      setShowAllFileTypes(next);
+                      if (crumbs.length > 0) {
+                        const last = crumbs[crumbs.length - 1];
+                        loadFolder(last.id, crumbs, next);
+                      } else {
+                        openFoldersRoot(next);
+                      }
+                    }}
+                    title="Show all file types in folder (not just .nc1/.nc/.dstv)"
+                  >
+                    All types
+                  </button>
+                )}
 
                 <button
                   className="vp-btn"
@@ -239,7 +267,10 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
                   </div>
                 ) : filtered.length === 0 ? (
                   <div className="tc-empty-state">
-                    <span>No .nc1 / .nc / .dstv files found here.</span>
+                    <span>
+                      No .nc1 / .nc / .dstv files found.
+                      {viewMode === 'all' ? ' Try the Folders tab to inspect project folders.' : ''}
+                    </span>
                   </div>
                 ) : (
                   filtered.map((item) => (
@@ -251,8 +282,10 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
                     >
                       {item.type === 'FOLDER' ? (
                         <Folder size={15} className="tc-folder-icon" />
-                      ) : (
+                      ) : item.isNc ? (
                         <FileCode2 size={15} className="tc-file-icon" />
+                      ) : (
+                        <File size={15} style={{ color: '#9ca3af', flexShrink: 0 }} />
                       )}
                       <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
                         <span className="tc-file-name">{item.name}</span>
@@ -282,7 +315,7 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
         <div className="modal-footer">
           <span className="copyright-text">
             {session.project
-              ? `Region: ${session.project.location} · ${filtered.length} item${filtered.length === 1 ? '' : 's'}`
+              ? `Region: ${session.project.location}${scanInfo ? ` · ${scanInfo}` : ''}`
               : 'Trimble Connect Workspace Extension'}
           </span>
           <button className="primary-btn" onClick={onClose}>
