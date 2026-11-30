@@ -14,6 +14,7 @@ export interface ConnectFileItem {
   size?: number;
   modifiedOn?: string;
   parentId?: string;
+  folderPath?: string;
 }
 
 export interface ConnectSession {
@@ -116,13 +117,52 @@ export async function requestConnectAccessToken(
   if (status === 'denied') {
     throw new Error('Access token permission was denied by the user.');
   }
-  throw new Error('Waiting for Trimble Connect access token permission approval.');
+  throw new Error(
+    'Please approve the Trimble Connect permission prompt, then click Refresh.'
+  );
+}
+
+/**
+ * Fetch the project's root folder ID via Connect Core API (/projects/{id})
+ * since WorkspaceAPI.project.getProject() does not always include rootId.
+ */
+export async function fetchProjectRootId(
+  project: ConnectProjectInfo,
+  accessToken: string
+): Promise<string> {
+  if (project.rootId) return project.rootId;
+  const base = getConnectApiBaseUrl(project.location);
+  const res = await fetch(`${base}/projects/${encodeURIComponent(project.id)}`, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch project details (${res.status}).`);
+  }
+  const data = (await res.json()) as Record<string, unknown>;
+  const rootId = String(data.rootId ?? data.rootFolderId ?? '');
+  if (!rootId) {
+    throw new Error('Project root folder ID was not returned by Trimble Connect.');
+  }
+  return rootId;
+}
+
+function normalizeItems(raw: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(raw)) return raw as Array<Record<string, unknown>>;
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (Array.isArray(obj.items)) return obj.items as Array<Record<string, unknown>>;
+    if (Array.isArray(obj.data)) return obj.data as Array<Record<string, unknown>>;
+  }
+  return [];
 }
 
 export async function fetchFolderItems(
   project: ConnectProjectInfo,
   folderId: string,
-  accessToken: string
+  accessToken: string,
+  includeAllFiles = false
 ): Promise<ConnectFileItem[]> {
   const base = getConnectApiBaseUrl(project.location);
   const res = await fetch(`${base}/folders/${encodeURIComponent(folderId)}/items`, {
@@ -133,7 +173,7 @@ export async function fetchFolderItems(
   if (!res.ok) {
     throw new Error(`Trimble Connect API error (${res.status}) while listing folder.`);
   }
-  const data = (await res.json()) as Array<Record<string, unknown>>;
+  const data = normalizeItems(await res.json());
   return data
     .map((item) => ({
       id: String(item.id ?? ''),
@@ -145,39 +185,64 @@ export async function fetchFolderItems(
       modifiedOn: item.modifiedOn ? String(item.modifiedOn) : undefined,
       parentId: item.parentId ? String(item.parentId) : undefined,
     }))
-    .filter((item) => item.type === 'FOLDER' || isNcFileName(item.name))
+    .filter((item) => includeAllFiles || item.type === 'FOLDER' || isNcFileName(item.name))
     .sort((a, b) => {
       if (a.type !== b.type) return a.type === 'FOLDER' ? -1 : 1;
       return a.name.localeCompare(b.name);
     });
 }
 
-export async function searchProjectNcFiles(
+/**
+ * Recursively scan project folders starting from rootId to find ALL .nc1 / .nc / .dstv files.
+ * Works instantaneously without relying on search indexing or wildcard syntax.
+ */
+export async function findAllProjectNcFiles(
   project: ConnectProjectInfo,
-  accessToken: string
-): Promise<ConnectFileItem[]> {
-  const base = getConnectApiBaseUrl(project.location);
-  const url = `${base}/search?projectId=${encodeURIComponent(project.id)}&query=nc&type=FILE`;
-  const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
-  if (!res.ok) {
-    throw new Error(`Trimble Connect search error (${res.status}).`);
+  accessToken: string,
+  maxFolders = 60
+): Promise<{ rootId: string; files: ConnectFileItem[] }> {
+  const rootId = await fetchProjectRootId(project, accessToken);
+  const found: ConnectFileItem[] = [];
+  const queue: { id: string; path: string }[] = [{ id: rootId, path: '' }];
+  const visited = new Set<string>([rootId]);
+  let scanned = 0;
+
+  while (queue.length > 0 && scanned < maxFolders) {
+    // Process up to 4 folders in parallel
+    const batch = queue.splice(0, 4);
+    scanned += batch.length;
+
+    const results = await Promise.all(
+      batch.map(async (folder) => {
+        try {
+          const items = await fetchFolderItems(project, folder.id, accessToken, false);
+          return { folder, items };
+        } catch {
+          return { folder, items: [] as ConnectFileItem[] };
+        }
+      })
+    );
+
+    for (const { folder, items } of results) {
+      for (const item of items) {
+        if (item.type === 'FOLDER') {
+          if (!visited.has(item.id)) {
+            visited.add(item.id);
+            const nextPath = folder.path ? `${folder.path} / ${item.name}` : item.name;
+            queue.push({ id: item.id, path: nextPath });
+          }
+        } else if (isNcFileName(item.name)) {
+          found.push({
+            ...item,
+            folderPath: folder.path || 'Project Root',
+          });
+        }
+      }
+    }
   }
-  const data = (await res.json()) as Array<Record<string, unknown>>;
-  return data
-    .map((item) => ({
-      id: String(item.id ?? ''),
-      name: String(item.name ?? ''),
-      type: 'FILE' as const,
-      size: typeof item.size === 'number' ? item.size : undefined,
-      modifiedOn: item.modifiedOn ? String(item.modifiedOn) : undefined,
-      parentId: item.parentId ? String(item.parentId) : undefined,
-    }))
-    .filter((item) => isNcFileName(item.name))
-    .sort((a, b) => a.name.localeCompare(b.name));
+
+  found.sort((a, b) => a.name.localeCompare(b.name));
+  return { rootId, files: found };
 }
 
 export async function downloadProjectNcFile(

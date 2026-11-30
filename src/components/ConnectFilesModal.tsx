@@ -14,8 +14,9 @@ import {
   ConnectSession,
   downloadProjectNcFile,
   fetchFolderItems,
+  fetchProjectRootId,
+  findAllProjectNcFiles,
   requestConnectAccessToken,
-  searchProjectNcFiles,
 } from '../tc/connectClient';
 
 interface ConnectFilesModalProps {
@@ -38,7 +39,8 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
 }) => {
   const [items, setItems] = useState<ConnectFileItem[]>([]);
   const [crumbs, setCrumbs] = useState<Crumb[]>([]);
-  const [viewMode, setViewMode] = useState<'search' | 'folders'>('search');
+  const [rootId, setRootId] = useState<string | null>(session.project?.rootId ?? null);
+  const [viewMode, setViewMode] = useState<'all' | 'folders'>('all');
   const [filterText, setFilterText] = useState('');
   const [loading, setLoading] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
@@ -52,15 +54,19 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
     return token;
   };
 
-  const loadSearch = async () => {
+  const loadAllNcFiles = async () => {
     if (!session.project) return;
     setLoading(true);
     setError(null);
     try {
       const token = await ensureToken();
-      const found = await searchProjectNcFiles(session.project, token);
-      setItems(found);
-      setViewMode('search');
+      const { rootId: resolvedRoot, files } = await findAllProjectNcFiles(
+        { ...session.project, rootId: rootId ?? session.project.rootId },
+        token
+      );
+      setRootId(resolvedRoot);
+      setItems(files);
+      setViewMode('all');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -74,7 +80,7 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
     setError(null);
     try {
       const token = await ensureToken();
-      const list = await fetchFolderItems(session.project, folderId, token);
+      const list = await fetchFolderItems(session.project, folderId, token, false);
       setItems(list);
       setCrumbs(nextCrumbs);
       setViewMode('folders');
@@ -85,12 +91,29 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
     }
   };
 
+  const openFoldersRoot = async () => {
+    if (!session.project) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const token = await ensureToken();
+      const rid =
+        rootId ?? (await fetchProjectRootId(session.project, token));
+      setRootId(rid);
+      await loadFolder(rid, [{ id: rid, name: 'Project Root' }]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setLoading(false);
+    }
+  };
+
+  // Auto-load when opened or when accessToken arrives asynchronously
   useEffect(() => {
     if (session.mode === 'connected' && session.project) {
-      loadSearch();
+      loadAllNcFiles();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session.mode, session.project?.id]);
+  }, [session.mode, session.project?.id, session.accessToken]);
 
   const handleOpenItem = async (item: ConnectFileItem) => {
     if (!session.project) return;
@@ -113,7 +136,9 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
   };
 
   const filtered = items.filter((it) =>
-    it.name.toLowerCase().includes(filterText.trim().toLowerCase())
+    `${it.name} ${it.folderPath ?? ''}`
+      .toLowerCase()
+      .includes(filterText.trim().toLowerCase())
   );
 
   return (
@@ -148,23 +173,17 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
               <div className="tc-browser-toolbar">
                 <div className="btn-group">
                   <button
-                    className={`vp-btn ${viewMode === 'search' ? 'active' : ''}`}
-                    onClick={loadSearch}
+                    className={`vp-btn ${viewMode === 'all' ? 'active' : ''}`}
+                    onClick={loadAllNcFiles}
                   >
                     All NC Files
                   </button>
-                  {session.project?.rootId && (
-                    <button
-                      className={`vp-btn ${viewMode === 'folders' ? 'active' : ''}`}
-                      onClick={() =>
-                        loadFolder(session.project!.rootId!, [
-                          { id: session.project!.rootId!, name: 'Project Root' },
-                        ])
-                      }
-                    >
-                      Folders
-                    </button>
-                  )}
+                  <button
+                    className={`vp-btn ${viewMode === 'folders' ? 'active' : ''}`}
+                    onClick={openFoldersRoot}
+                  >
+                    Folders
+                  </button>
                 </div>
 
                 <div className="tc-search-box">
@@ -180,10 +199,12 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
                 <button
                   className="vp-btn"
                   onClick={() => {
-                    if (viewMode === 'search') loadSearch();
+                    if (viewMode === 'all') loadAllNcFiles();
                     else if (crumbs.length > 0) {
                       const last = crumbs[crumbs.length - 1];
                       loadFolder(last.id, crumbs);
+                    } else {
+                      openFoldersRoot();
                     }
                   }}
                   title="Refresh"
@@ -214,7 +235,7 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
                 {loading ? (
                   <div className="tc-empty-state">
                     <Loader2 size={18} className="spin" />
-                    <span>Loading Trimble Connect project files...</span>
+                    <span>Scanning Trimble Connect project folders...</span>
                   </div>
                 ) : filtered.length === 0 ? (
                   <div className="tc-empty-state">
@@ -233,7 +254,14 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
                       ) : (
                         <FileCode2 size={15} className="tc-file-icon" />
                       )}
-                      <span className="tc-file-name">{item.name}</span>
+                      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+                        <span className="tc-file-name">{item.name}</span>
+                        {item.folderPath && viewMode === 'all' && (
+                          <span style={{ fontSize: '10.5px', color: '#6b7280' }}>
+                            {item.folderPath}
+                          </span>
+                        )}
+                      </div>
                       {downloadingId === item.id ? (
                         <Loader2 size={14} className="spin" />
                       ) : (
@@ -254,7 +282,7 @@ export const ConnectFilesModal: React.FC<ConnectFilesModalProps> = ({
         <div className="modal-footer">
           <span className="copyright-text">
             {session.project
-              ? `Region: ${session.project.location}`
+              ? `Region: ${session.project.location} · ${filtered.length} item${filtered.length === 1 ? '' : 's'}`
               : 'Trimble Connect Workspace Extension'}
           </span>
           <button className="primary-btn" onClick={onClose}>
